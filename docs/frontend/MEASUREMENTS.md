@@ -4,7 +4,24 @@ Measured 2026-07-31 on a 16-core Apple M3 Max MacBook Pro with 64 GB RAM,
 macOS 27.0 (26A5388g), Node 24.14.0, and Google Chrome 150.0.7871.187.
 These are development-machine measurements, not portable benchmarks.
 
-Measured-source SHA-256: `49f7b196fd52d1ea724f901bfc5fbd70eb3e07f4fa789003fc0c998a350a7d3d`
+Measured-source SHA-256: `5efe1fb3232d033549c1a240393bcae46ad3f55cbbf73b2db77b50c525b6e3eb`
+
+Hash rebound 2026-12-02 for the agy adapter (feat/agy-adapter): the same shape as
+the grok and cursor entries below. `src/viewer/snapshot.js` gained one entry in the
+`TOOL_ID_ADAPTERS` set (per-agent `toolIds` flag derivation — a Set membership test
+on an existing code path, no new work per request), `src/viewer/journal-view.js`
+and `viewer/src/fold/journalJoin.ts` gained a conditional `rec.resetCum` branch
+inside `case 'session'` (an untaken boolean check on existing session records that
+mirrors `src/journal.js` for atomic thread-switch usage resets), and `viewer/dist`
+was rebuilt because the UI adapter registry (`viewer/src/ui/tokens.ts`) gained the
+`agy` color tokens, `AG` monogram and order entry, `primitives.css` gained one
+`.ad-agy` rule, and `viewer/src/features/control/verdict.ts` updated one static
+string for live-steer receipts ("delivered into the agent’s live process"). No
+measured browser code path changes shape — the registry additions are constant-size
+lookups rendered only when an agy agent appears, and no perf fixture emits one.
+The §3.7 built captures were regenerated against the new bundle. Browser rows below
+were NOT re-measured for this entry and remain measurements of the previous bundle's
+identical hot paths.
 
 Hash rebound 2026-10-03 for the server-hostname tab title: `src/viewer/static.js`
 renders `flowition | <short hostname>` into the index HTML, and `http.js` serves that

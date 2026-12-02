@@ -145,7 +145,20 @@ function consume(view, rec) {
       }
       break
     case 'session':
-      if (rec.key != null) view.sessions.set(rec.key, rec.sessionId ?? null)
+      if (rec.key != null) {
+        view.sessions.set(rec.key, rec.sessionId ?? null)
+        if (rec.resetCum) {
+          const cum = {
+            input: Number(rec.cum?.input) || 0,
+            output: Number(rec.cum?.output) || 0,
+          }
+          const spend = view.usageCumSpend.get(rec.key) ?? { input: 0, output: 0 }
+          spend.input += Math.max(0, cum.input)
+          spend.output += Math.max(0, cum.output)
+          view.usageCumSpend.set(rec.key, spend)
+          view.usageCum.set(rec.key, cum)
+        }
+      }
       break
     case 'usage-cum': {
       if (rec.key == null) break

@@ -217,6 +217,8 @@ kbd {
                border-color: color-mix(in oklab, var(--ad-cursor) 26%, var(--canvas)); }
 .ad-grok     { background: var(--ad-grok-tint);     color: var(--ad-grok);
                border-color: color-mix(in oklab, var(--ad-grok) 26%, var(--canvas)); }
+.ad-agy      { background: var(--ad-agy-tint);      color: var(--ad-agy);
+               border-color: color-mix(in oklab, var(--ad-agy) 26%, var(--canvas)); }
 .ad-mock     { background: var(--ad-mock-tint);     color: var(--ad-mock);
                border-color: color-mix(in oklab, var(--ad-mock) 26%, var(--canvas)); }
 .ad-unknown  { background: var(--ad-unknown-tint);  color: var(--ad-unknown);

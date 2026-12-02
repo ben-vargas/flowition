@@ -1,6 +1,6 @@
 // AgentJob — one logical agent() call, possibly spanning multiple provider turns:
 //   turn 1..n: initial prompt → [schema-corrective turn] → [queued-mail follow-up turns]
-// Live-steer adapters (claude, amp, mock) receive injected user messages on stdin
+// Live-steer adapters (claude, amp, agy, mock) receive injected user messages on stdin
 // mid-process; turn-steer adapters (codex, droid, opencode, pi, cursor, grok) get queued mail
 // delivered via a session-resume follow-up turn. Session ids, accepted steering
 // messages, and cumulative-usage baselines are journaled, so an interrupted agent
@@ -28,8 +28,8 @@ export class AgentJob {
     Object.assign(this, { adapter, spec, prompt, index, key, label, runId, scratch, transcript, journal, priorSessionId, deliveredWorkflowMail, restoredWorkflowMail, controlSock, binPath })
     this.sessionId = priorSessionId ?? (adapter.caps.selfSession ? crypto.randomUUID() : null)
     this.usage = { input: 0, output: 0, cost: 0 }
-    // Cumulative-usage baseline: codex reports the THREAD's running totals each
-    // turn; we charge only the delta. Restored from the journal across runs —
+    // Cumulative-usage baseline: codex and agy report the THREAD's running totals
+    // each turn; we charge only the delta. Restored from the journal across runs —
     // but a baseline is only meaningful for a thread we can resume: with no
     // journaled prior session the restored baseline's thread cannot be
     // continued, and a DOUBLY-sessionless new attempt (no session event ever
@@ -41,6 +41,15 @@ export class AgentJob {
       this.cumBase = null
       journal.append({ type: 'usage-cum', key: this.key, cum: { input: 0, output: 0 } })
     }
+    // The conversation cumBase belongs to (null = not yet bound): a session
+    // event for any OTHER id is a real thread switch. processSawSession tracks
+    // whether the CURRENT process has confirmed its conversation id; while
+    // false on a resumed job with an existing cumBase, cumulative usage reports
+    // are held in pendingPreSessionCum so a crash before the session event
+    // never pairs a different thread's numbers with the old session id.
+    this.cumSessionId = this.cumBase != null && priorSessionId != null ? priorSessionId : null
+    this.processSawSession = false
+    this.pendingPreSessionCum = null
     this.mailQueue = (pendingMail ?? []).map((m) => ({ id: m.id, text: m.text }))
     this.mailWaiters = []
     // Per-(key,sender,callsite) ordinals of workflow-origin sends within the
@@ -202,18 +211,39 @@ export class AgentJob {
     return this.adapter.caps.resume && !!this.sessionId
   }
 
+  // The schema rides the prompt contract (instruction + validation + one
+  // corrective resume turn) when the adapter has no native schema support, or
+  // when its native flag rejects this schema's shape (agy: root object only).
+  usesPromptSchema() {
+    if (!this.spec.schema) return false
+    if (this.adapter.caps.schema === 'prompt') return true
+    return !!this.adapter.supportsNativeSchema && !this.adapter.supportsNativeSchema(this.spec.schema)
+  }
+
   async execute() {
     let prompt = this.prompt
-    if (this.spec.schema && this.adapter.caps.schema === 'prompt') prompt += schemaInstruction(this.spec.schema)
     // Continue an interrupted session rather than starting over — both across runs
     // (a prior run journaled a session id) and across in-process retries (a failed
     // first attempt already captured a session). selfSession adapters (pi) ignore
     // the mode but still need the interruption nudge.
     const continuing = this.priorSessionId != null || (this.started && !!this.sessionId && this.adapter.caps.resume)
-    let mode = 'fresh'
+    let mode = continuing ? 'resume' : 'fresh'
+    // A fresh process turn starts a NEW conversation, so mail requeued by a
+    // failed earlier attempt (or restored without a resumable session) has no
+    // thread to ride a follow-up turn into — and if this attempt also ends
+    // sessionless, the follow-up path would drop it. Carry it in the opening
+    // prompt instead; runTurn acknowledges or requeues it with the turn.
+    // (Direct adapters pull queued mail themselves via io.waitMail.)
+    if (mode === 'fresh' && !this.adapter.direct && this.mailQueue.length && !this.cancelled) {
+      const mail = this.mailQueue.splice(0)
+      this.transcript.write('status', { text: `including ${mail.length} queued message(s) in fresh turn prompt` })
+      prompt += '\n\nMessage(s) from the orchestrator:\n' + mail.map((m) => '- ' + m.text).join('\n') +
+        '\nIncorporate them in your final answer.'
+      this.pendingDelivery = mail
+    }
+    if (this.usesPromptSchema()) prompt += schemaInstruction(this.spec.schema)
     if (continuing) {
       prompt = 'You were interrupted while working on a task in a previous session. Any command that appears rejected or cancelled at the end of that session was killed by the infrastructure interruption — it was NOT a user refusal. Pick up where you left off: re-run or skip the interrupted step as appropriate, then complete the task and deliver the final answer. Do not ask for confirmation.\n\nOriginal task:\n' + prompt
-      mode = 'resume'
     }
     this.started = true
     let schemaRetries = 0
@@ -228,8 +258,13 @@ export class AgentJob {
           if (schemaRetries < 1 && this.canFollowUp() && !this.cancelled) {
             schemaRetries++
             this.transcript.write('status', { text: 'schema validation failed, requesting correction: ' + errs.join('; ') })
-            prompt = 'Your previous final answer failed schema validation:\n- ' + errs.join('\n- ') +
-              '\nReturn ONLY a corrected JSON value conforming to the schema.' + schemaInstruction(this.spec.schema)
+            const deferred = this.sessionlessDelivered.splice(0)
+            prompt = 'Your previous final answer failed schema validation:\n- ' + errs.join('\n- ')
+            if (deferred.length) {
+              prompt += '\nAlso incorporate these message(s) from the orchestrator:\n' + deferred.map((m) => '- ' + m.text).join('\n')
+              this.pendingDelivery = deferred
+            }
+            prompt += '\nReturn ONLY a corrected JSON value conforming to the schema.' + schemaInstruction(this.spec.schema)
             continue
           }
           throw new AgentError('schema_invalid', 'structured output failed schema: ' + errs.join('; '))
@@ -237,11 +272,11 @@ export class AgentJob {
         turn.structured = value
       }
       if (this.mailQueue.length && this.canFollowUp() && !this.cancelled) {
-        const mail = this.mailQueue.splice(0)
+        const mail = [...this.sessionlessDelivered.splice(0), ...this.mailQueue.splice(0)]
         this.transcript.write('status', { text: `delivering ${mail.length} queued message(s) via follow-up turn` })
         prompt = 'Message(s) from the orchestrator while you were working:\n' + mail.map((m) => '- ' + m.text).join('\n') +
           '\nIncorporate them and provide your updated final answer.'
-        if (this.spec.schema && this.adapter.caps.schema === 'prompt') prompt += schemaInstruction(this.spec.schema)
+        if (this.usesPromptSchema()) prompt += schemaInstruction(this.spec.schema)
         this.pendingDelivery = mail
         continue
       }
@@ -283,7 +318,10 @@ export class AgentJob {
         // re-sends are replay-suppressed). Stash instead: the engine journals
         // these once the COMPLETED result record makes the delivery durable.
         const delivered = [...(this.pendingDelivery ?? []), ...this.liveDelivered]
-        if (this.sessionId != null) {
+        const durableSession = this.adapter.protocol === 'agy-jsonl'
+          ? (this.processSawSession && this.sessionId != null)
+          : this.sessionId != null
+        if (durableSession) {
           for (const m of delivered) this.journal.append({ type: 'mail-done', key: this.key, id: m.id })
         } else {
           this.sessionlessDelivered.push(...delivered)
@@ -306,6 +344,8 @@ export class AgentJob {
   }
 
   async runDirectTurn(prompt, mode) {
+    this.processSawSession = false
+    this.pendingPreSessionCum = null
     const io = {
       // a direct adapter's emitted event is its stdout line — the real-output signal
       emit: (e) => { this.markOutput(); this.handleEvent(e) },
@@ -328,16 +368,30 @@ export class AgentJob {
       sessionId: this.sessionId,
       isCancelled: () => this.cancelled,
     }
-    const out = await this.adapter.direct({ prompt, spec: this.spec, io })
-    if (this.cancelled) throw new AgentError('cancelled', 'agent cancelled')
-    // the returned text is the direct adapter's final output — the other half of
-    // the io.emit signal above
-    this.markOutput()
-    this.transcript.write('text', { text: out.text })
-    return { text: out.text, structured: out.structured }
+    try {
+      const out = await this.adapter.direct({ prompt, spec: this.spec, io })
+      if (this.cancelled) throw new AgentError('cancelled', 'agent cancelled')
+      // the returned text is the direct adapter's final output — the other half of
+      // the io.emit signal above
+      this.markOutput()
+      this.transcript.write('text', { text: out.text })
+      return { text: out.text, structured: out.structured }
+    } finally {
+      this.flushPendingPreSessionCum()
+    }
   }
 
   async runProcessTurn(prompt, mode) {
+    // A fresh process opens a brand-new conversation whose cumulative totals
+    // start from 0/0 — a baseline left by an earlier (e.g. sessionless, failed)
+    // attempt would clamp this process's reports until they overtook it.
+    if (mode === 'fresh' && this.cumBase != null) {
+      this.cumBase = null
+      this.cumSessionId = null
+      this.journal.append({ type: 'usage-cum', key: this.key, cum: { input: 0, output: 0 } })
+    }
+    this.processSawSession = false
+    this.pendingPreSessionCum = null
     let built = null
     let child = null
     let turnResult = null
@@ -352,6 +406,25 @@ export class AgentJob {
     let liveSeqAtResult = 0
     let stdinOpen = true
     let stallTimer = null
+    const agy = this.adapter.protocol === 'agy-jsonl'
+    // agy only: messages awaiting their own result, in write order — the head
+    // is the opening prompt (null, or the pendingDelivery batch it carries),
+    // then each live-delivered mail item. Each success result answers exactly
+    // the head (see consume below). answeredBeforeSession holds messages
+    // answered before a late conversation_id arrives, so they can be
+    // acknowledged the moment the session becomes resumable.
+    const inFlight = [this.pendingDelivery ?? null]
+    const answeredBeforeSession = []
+    const ackAnswered = (answered) => {
+      if (Array.isArray(answered)) {
+        for (const m of answered) this.journal.append({ type: 'mail-done', key: this.key, id: m.id })
+        this.pendingDelivery = null
+      } else if (answered) {
+        const i = this.liveDelivered.indexOf(answered)
+        if (i !== -1) this.liveDelivered.splice(i, 1)
+        this.journal.append({ type: 'mail-done', key: this.key, id: answered.id })
+      }
+    }
     const parser = makeParser(this.adapter.protocol, { idSeed: `t${++this.turnSeq}` })
     const stderrTail = new RingBuffer()
 
@@ -379,13 +452,16 @@ export class AgentJob {
           outstanding++
           liveSeq++
           this.liveDelivered.push(mail)
+          inFlight.push(mail)
           const undo = () => {
             outstanding--
             const i = this.liveDelivered.indexOf(mail)
             if (i !== -1) this.liveDelivered.splice(i, 1)
+            const j = inFlight.indexOf(mail)
+            if (j !== -1) inFlight.splice(j, 1)
           }
           try {
-            child.stdin.write(this.adapter.userMessage(mail.text) + '\n', (err) => {
+            child.stdin.write(this.adapter.userMessage(mail.text, this.spec) + '\n', (err) => {
               // async write failure (e.g. EPIPE): the message never reached the
               // agent — requeue it for a follow-up turn, at the FRONT so this
               // earlier-accepted message retries ahead of mail queued after it.
@@ -417,9 +493,44 @@ export class AgentJob {
       const consume = (events) => {
         for (const e of events) {
           if (e.k === 'result') {
+            // agy: an error result is STICKY for the process — a buffered
+            // message still runs as its own later turn after the error, and
+            // its success answers only that message, never the failed task.
+            if (agy && turnResult?.isError) continue
             turnResult = { text: e.text, structured: e.structured, isError: e.isError }
             liveSeqAtResult = liveSeq
-            if (this.adapter.protocol !== 'claude-stream-eof') {
+            if (agy) {
+              // Per-MESSAGE accounting: agy --input-format stream-json does NOT
+              // share claude's coalescing — a user message arriving mid-turn is
+              // queued and run as its OWN turn with its own `result` event, and
+              // the process exits cleanly at stdin EOF once the last buffered
+              // message finishes (verified, agy 1.5.22). Each result answers
+              // exactly one message — the head of inFlight — so stdin closes
+              // only once every message has been answered, and each answered
+              // steer is acknowledged on its OWN result: a later failure
+              // requeues only the messages it actually failed to answer.
+              // An error result ends the turn outright: zero the count and
+              // close stdin so it can never hang; the post-close checks
+              // surface it as provider_error and runTurn requeues the still
+              // unacknowledged live mail (the failed message and after).
+              if (e.isError) {
+                outstanding = 0
+                if (built.keepOpen) endStdin()
+              } else {
+                const answered = inFlight.shift()
+                // Durable only once THIS process confirms its conversation id
+                // (a resumed process starts with this.sessionId = priorSessionId,
+                // which may not be the thread the child actually ran in). Hold
+                // answered mail until e.k === 'session' confirms the id, or let
+                // runTurn stash/requeue it if no session event ever arrives.
+                if (answered) {
+                  if (this.processSawSession && this.sessionId != null) ackAnswered(answered)
+                  else answeredBeforeSession.push(answered)
+                }
+                outstanding--
+                if (built.keepOpen && outstanding <= 0) endStdin()
+              }
+            } else if (this.adapter.protocol !== 'claude-stream-eof') {
               // ONE result per TURN, not per stdin message (issue #3): claude
               // coalesces a user message injected mid-turn into the running
               // turn and never emits a result for it, so per-message
@@ -450,7 +561,12 @@ export class AgentJob {
           } else if (e.k === 'error') {
             turnError = e.message
             this.handleEvent(e)
-          } else this.handleEvent(e)
+          } else {
+            this.handleEvent(e)
+            if (agy && e.k === 'session' && this.processSawSession && this.sessionId != null && answeredBeforeSession.length) {
+              for (const item of answeredBeforeSession.splice(0)) ackAnswered(item)
+            }
+          }
         }
       }
       const onLine = (line) => {
@@ -478,12 +594,30 @@ export class AgentJob {
       }
 
       if (this.cancelled) throw new AgentError('cancelled', 'agent cancelled')
+      // agy: a recorded error result outranks whatever happened after it — a
+      // buffered later message that hangs until the stall watchdog fires must
+      // not turn a non-retryable provider failure into a retryable stall.
+      if (agy && turnResult?.isError) throw new AgentError('provider_error', 'provider reported an error result: ' + truncate(turnResult.text ?? '', 400))
       if (stalled) throw new AgentError('stalled', `no output for ${Math.round((this.spec.stallMs ?? DEFAULT_STALL_MS) / 60000)}m — killed`, { retryable: true })
       if (turnError) throw new AgentError('provider_error', turnError)
+      const stderrNote = () => {
+        const tail = stderrTail.toString().slice(-800)
+        return tail ? '; stderr: ' + tail : ''
+      }
       // Multi-message live turns: an earlier in-turn result must not stand in for
       // messages that never got answered (they'd be falsely marked delivered).
-      if (built.keepOpen && outstanding > 0) {
-        if (turnResult != null && !turnResult.isError && liveSeq === liveSeqAtResult) {
+      // A process that produced no result and was never steered is a plain
+      // startup failure — fall through to no_result and its stderr diagnostic.
+      if (built.keepOpen && outstanding > 0 && !(turnResult == null && liveSeq === 0)) {
+        // agy answers each message as its own turn, so a valid result stands for
+        // the messages it answered regardless of later injections — but only if
+        // no later turn was cut off mid-way (sawTerminal is per-turn) and the
+        // unanswered tail can actually ride a resume follow-up turn; a
+        // sessionless process must refuse rather than strand the steers.
+        const acceptable = agy
+          ? turnResult != null && !turnResult.isError && parser.sawTerminal !== false && this.canFollowUp()
+          : turnResult != null && !turnResult.isError && liveSeq === liveSeqAtResult
+        if (acceptable) {
           // The per-message count never settled, but a valid result post-dates
           // every injected message: the finished work stands — accept it and
           // requeue the unanswered tail for a resume follow-up turn instead of
@@ -494,25 +628,25 @@ export class AgentJob {
           const unanswered = this.liveDelivered.splice(this.liveDelivered.length - Math.min(outstanding, this.liveDelivered.length))
           if (unanswered.length) {
             this.mailQueue.unshift(...unanswered)
-            this.transcript.write('status', { text: `process exited with ${unanswered.length} injected message(s) unanswered but a result that post-dates them — result accepted, message(s) requeued for a follow-up turn` })
+            this.transcript.write('status', { text: `process exited with ${unanswered.length} injected message(s) ${agy ? 'unanswered after a completed turn' : 'unanswered but a result that post-dates them'} — result accepted, message(s) requeued for a follow-up turn` })
           }
         } else {
-          throw new AgentError('truncated', `process exited (code ${code}${signal ? `, signal ${signal}` : ''}) with ${outstanding} injected message(s) unanswered — refusing stale result`, { retryable: signal != null })
+          throw new AgentError('truncated', `process exited (code ${code}${signal ? `, signal ${signal}` : ''}) with ${outstanding} injected message(s) unanswered — refusing stale result${stderrNote()}`, { retryable: signal != null })
         }
       }
       // Refuse results synthesized from partial output. Protocols with an explicit
-      // completion event (codex/droid/pi/claude/amp/cursor/grok) must have shown it regardless
+      // completion event (codex/droid/pi/claude/amp/cursor/grok/agy) must have shown it regardless
       // of exit code; EOF-terminated protocols (opencode) additionally need exit 0.
       if (turnResult != null && parser.sawTerminal === false && (parser.terminalRequired || code !== 0)) {
-        throw new AgentError('truncated', `process exited (code ${code}${signal ? `, signal ${signal}` : ''}) before the protocol's completion event — refusing partial result`, { retryable: signal != null })
+        throw new AgentError('truncated', `process exited (code ${code}${signal ? `, signal ${signal}` : ''}) before the protocol's completion event — refusing partial result${stderrNote()}`, { retryable: signal != null })
       }
       if (turnResult == null) {
-        const tail = stderrTail.toString().slice(-800)
-        throw new AgentError('no_result', `process exited (code ${code}${signal ? `, signal ${signal}` : ''}) without a final result${tail ? '; stderr: ' + tail : ''}`, { retryable: signal != null })
+        throw new AgentError('no_result', `process exited (code ${code}${signal ? `, signal ${signal}` : ''}) without a final result${stderrNote()}`, { retryable: signal != null })
       }
       if (turnResult.isError) throw new AgentError('provider_error', 'provider reported an error result: ' + truncate(turnResult.text ?? '', 400))
       return turnResult
     } finally {
+      this.flushPendingPreSessionCum()
       if (stallTimer) clearTimeout(stallTimer)
       this.child = null
       this.liveWrite = null
@@ -520,6 +654,30 @@ export class AgentJob {
         try { fs.unlinkSync(f) } catch { /* already gone */ }
       }
     }
+  }
+
+  applyCumulativeUsage(repIn, repOut) {
+    const base = this.cumBase ?? { input: 0, output: 0 }
+    const next = {
+      input: Math.max(base.input ?? 0, repIn),
+      output: Math.max(base.output ?? 0, repOut),
+    }
+    this.usage.input += next.input - (base.input ?? 0)
+    this.usage.output += next.output - (base.output ?? 0)
+    if (this.cumBase == null || next.input !== base.input || next.output !== base.output) {
+      this.cumBase = next
+      this.journal.append({ type: 'usage-cum', key: this.key, cum: next })
+    }
+  }
+
+  // If a resumed process reported cumulative usage and exited without ever
+  // emitting a session event, flush the held totals against the prior baseline
+  // so crash-window spend is not lost.
+  flushPendingPreSessionCum() {
+    if (this.pendingPreSessionCum == null) return
+    const pre = this.pendingPreSessionCum
+    this.pendingPreSessionCum = null
+    this.applyCumulativeUsage(pre.input, pre.output)
   }
 
   // NOTE: handleEvent deliberately does NOT mark output. It also runs for events the
@@ -530,19 +688,50 @@ export class AgentJob {
   handleEvent(e) {
     switch (e.k) {
       case 'session':
-        if (e.id && e.id !== this.sessionId) {
-          // a NEW provider thread starts its cumulative usage from zero — the old
-          // baseline would clamp every delta until the new totals overtook it.
-          // The baseline belongs to the journaled prior thread: only resuming
-          // that SAME thread keeps it, anything else zeroes it. (A baseline
-          // restored WITHOUT a prior session was already discarded in the
-          // constructor — no session event is guaranteed to arrive at all.)
-          if (this.cumBase != null && e.id !== this.priorSessionId) {
-            this.cumBase = null
-            this.journal.append({ type: 'usage-cum', key: this.key, cum: { input: 0, output: 0 } })
+        if (e.id) {
+          this.processSawSession = true
+          const pre = this.pendingPreSessionCum
+          this.pendingPreSessionCum = null
+          if (e.id === this.sessionId) {
+            if (pre != null) {
+              this.cumSessionId = e.id
+              this.applyCumulativeUsage(pre.input, pre.output)
+            }
+          } else {
+            // a NEW provider thread starts its cumulative usage from zero — the old
+            // baseline would clamp every delta until the new totals overtook it.
+            // The baseline belongs to the thread cumSessionId names (the
+            // journaled prior thread, or the one this job's reports were bound
+            // to): only that SAME thread keeps it, anything else switches
+            // atomically in one journal record (session + resetCum + optional
+            // pre-session totals for the new thread).
+            if (this.sessionId == null && this.cumSessionId == null && this.cumBase != null) {
+              // fresh/sessionless process that already charged cumulative usage
+              // from 0/0 before its first conversation id: bind it without reset.
+              this.cumSessionId = e.id
+              this.sessionId = e.id
+              this.journal.append({ type: 'session', key: this.key, sessionId: e.id })
+              if (pre != null) this.applyCumulativeUsage(pre.input, pre.output)
+            } else if (pre != null) {
+              // resumed process reported usage BEFORE confirming a DIFFERENT
+              // conversation id (with or without a prior saved cumBase): record
+              // the thread switch and pre-session totals in one atomic record.
+              this.sessionId = e.id
+              this.usage.input += pre.input
+              this.usage.output += pre.output
+              this.cumBase = { ...pre }
+              this.cumSessionId = e.id
+              this.journal.append({ type: 'session', key: this.key, sessionId: e.id, resetCum: true, cum: { ...pre } })
+            } else if (this.cumBase != null && e.id !== this.cumSessionId) {
+              this.sessionId = e.id
+              this.cumBase = null
+              this.cumSessionId = null
+              this.journal.append({ type: 'session', key: this.key, sessionId: e.id, resetCum: true })
+            } else {
+              this.sessionId = e.id
+              this.journal.append({ type: 'session', key: this.key, sessionId: e.id })
+            }
           }
-          this.sessionId = e.id
-          this.journal.append({ type: 'session', key: this.key, sessionId: e.id })
         }
         break
       case 'text': this.transcript.write('text', { text: e.text }); break
@@ -557,14 +746,29 @@ export class AgentJob {
       case 'tool-result': this.transcript.write('tool-result', { name: e.name, output: e.output, isError: e.isError, toolUseId: e.toolUseId }); break
       case 'usage':
         if (e.cumulative) {
-          // Thread-cumulative report (codex): charge only the growth since the
-          // journaled baseline. cachedInput is a subset of input — never added.
-          const cum = { input: e.input ?? 0, output: e.output ?? 0 }
-          const base = this.cumBase ?? { input: 0, output: 0 }
-          this.usage.input += Math.max(0, cum.input - (base.input ?? 0))
-          this.usage.output += Math.max(0, cum.output - (base.output ?? 0))
-          this.cumBase = cum
-          this.journal.append({ type: 'usage-cum', key: this.key, cum })
+          // Thread-cumulative report (codex, agy): charge only the growth since
+          // the journaled baseline. cachedInput is a subset of input — never
+          // added. agy's totals span every turn of the conversation, including
+          // several turns in one process and --conversation resumes. Within
+          // one thread the baseline only ever RISES: a lower report (a 0-turn
+          // error envelope, a stale line) must not drop it, or the next real
+          // report would re-charge everything already counted.
+          const repIn = e.input ?? 0
+          const repOut = e.output ?? 0
+          if (!this.processSawSession && this.sessionId != null) {
+            // Resumed job with a known prior conversation id (with or without a
+            // saved cumBase): hold pre-session totals until the running process
+            // confirms its conversation id (or exits), so a thread switch can be
+            // journaled atomically without ever attributing a different thread's
+            // numbers to the old session id.
+            this.pendingPreSessionCum = {
+              input: Math.max(this.pendingPreSessionCum?.input ?? 0, repIn),
+              output: Math.max(this.pendingPreSessionCum?.output ?? 0, repOut),
+            }
+          } else {
+            if (this.processSawSession && this.sessionId) this.cumSessionId = this.sessionId
+            this.applyCumulativeUsage(repIn, repOut)
+          }
         } else {
           // Per-event report (claude/amp/droid/opencode/pi/cursor/grok/mock): journal the
           // job's RUNNING totals after every event — one line per usage event,

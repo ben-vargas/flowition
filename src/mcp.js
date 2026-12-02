@@ -23,7 +23,7 @@ const TOOLS = [
       properties: {
         file: { type: 'string', description: 'absolute path to a .workflow.js file' },
         args: { description: 'JSON args exposed to the workflow' },
-        adapter: { type: 'string', description: 'default adapter: claude|codex|amp|droid|opencode|pi|cursor|grok' },
+        adapter: { type: 'string', description: 'default adapter: claude|codex|amp|droid|opencode|pi|cursor|grok|agy' },
         model: { type: 'string' },
         effort: { type: 'string' },
         cwd: { type: 'string' },
@@ -34,7 +34,7 @@ const TOOLS = [
   },
   { name: 'flowition_status', description: 'Snapshot of a run: phases, agents, pending questions, live steering info.', inputSchema: { type: 'object', required: ['runId'], properties: { runId: { type: 'string' } } } },
   { name: 'flowition_result', description: 'Final result of a run, optionally waiting for completion.', inputSchema: { type: 'object', required: ['runId'], properties: { runId: { type: 'string' }, waitSeconds: { type: 'number', minimum: 0, maximum: 3600 } } } },
-  { name: 'flowition_send', description: 'Steer a live agent in a run (live-inject on claude/amp; queued follow-up turn elsewhere).', inputSchema: { type: 'object', required: ['runId', 'agent', 'message'], properties: { runId: { type: 'string' }, agent: { type: 'string' }, message: { type: 'string' } } } },
+  { name: 'flowition_send', description: 'Steer a live agent in a run (live-inject on claude/amp/agy; queued follow-up turn elsewhere).', inputSchema: { type: 'object', required: ['runId', 'agent', 'message'], properties: { runId: { type: 'string' }, agent: { type: 'string' }, message: { type: 'string' } } } },
   { name: 'flowition_answer', description: 'Answer a pending workflow ask() question.', inputSchema: { type: 'object', required: ['runId', 'questionId', 'answer'], properties: { runId: { type: 'string' }, questionId: { type: 'string' }, answer: { type: 'string' } } } },
   { name: 'flowition_cancel', description: 'Cancel a whole run or a single agent.', inputSchema: { type: 'object', required: ['runId'], properties: { runId: { type: 'string' }, agent: { type: 'string' } } } },
   { name: 'flowition_resume', description: 'Resume an interrupted run (detached): completed agents replay from the journal, interrupted agents continue their provider sessions.', inputSchema: { type: 'object', required: ['runId'], properties: { runId: { type: 'string' } } } },

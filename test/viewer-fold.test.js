@@ -584,6 +584,7 @@ test('RunDetail retains bounded attempt scopes and derives toolIds per mixed ada
     { t: 306, type: 'agent', index: 1, key: 'codex-key', adapter: 'codex', state: 'done' },
     { t: 307, type: 'agent', index: 2, key: 'cursor-key', adapter: 'cursor', state: 'done' },
     { t: 308, type: 'agent', index: 3, key: 'grok-key', adapter: 'grok', state: 'done' },
+    { t: 309, type: 'agent', index: 4, key: 'agy-key', adapter: 'agy', state: 'done' },
   ]))
   fs.writeFileSync(path.join(dir, 'journal.jsonl'), jsonl([
     { type: 'meta', createdAt: 1, workflowFile: '/tmp/scopes.js' },
@@ -608,6 +609,7 @@ test('RunDetail retains bounded attempt scopes and derives toolIds per mixed ada
     ['codex', true],
     ['cursor', true],
     ['grok', true],
+    ['agy', true],
   ])
 })
 

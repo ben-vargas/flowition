@@ -1,9 +1,12 @@
 // journal.jsonl — the resume log. Entry types:
 //   meta      {runId, workflowFile, fileHash, graphHash, args, seed, createdAt, keyVersion, defaults, budgetTotal}
 //   started   {key, index, label, adapter}
-//   session   {key, sessionId}          — provider session id, enables cross-run agent resume
+//   session   {key, sessionId, resetCum?, cum?} — provider session id, enables cross-run agent
+//                                         resume; resetCum:true atomically resets the cumulative
+//                                         usage chain on a thread switch (and optionally seeds
+//                                         cum for the new thread's pre-session totals)
 //   usage-cum {key, cum}                — running-total usage snapshot: the provider thread's
-//                                         cumulative totals for codex, the job's own running
+//                                         cumulative totals for codex and agy, the job's own running
 //                                         totals (journaled per usage event) for per-event
 //                                         adapters; a {0,0} record marks a restart of the totals
 //   mail      {key, id, text, origin, seq, sender, callsite} — steering message accepted for an
@@ -130,7 +133,23 @@ export class Journal {
           state.indexByKey.set(e.key, e.index)
           state.maxIndex = Math.max(state.maxIndex, e.index)
           break
-        case 'session': state.sessions.set(e.key, e.sessionId); break
+        case 'session': {
+          state.sessions.set(e.key, e.sessionId)
+          if (e.resetCum) {
+            // Atomic thread switch + cumulative-usage reset (and optional
+            // first totals for the new thread): prevents a crash between
+            // session change and usage-cum reset from pairing the new baseline
+            // with the old session id.
+            const cum = { input: e.cum?.input ?? 0, output: e.cum?.output ?? 0 }
+            state.usageCum.set(e.key, cum)
+            const t = cumTrack.get(e.key) ?? { prev: { input: 0, output: 0 }, spent: { input: 0, output: 0 } }
+            t.spent.input += Math.max(0, cum.input)
+            t.spent.output += Math.max(0, cum.output)
+            t.prev = cum
+            cumTrack.set(e.key, t)
+          }
+          break
+        }
         case 'usage-cum': {
           state.usageCum.set(e.key, e.cum)
           const t = cumTrack.get(e.key) ?? { prev: { input: 0, output: 0 }, spent: { input: 0, output: 0 } }

@@ -66,7 +66,7 @@ describe('§2.4 inbox rail — the three registers', () => {
     // sentence as its tooltip rather than leaving a bare word on the screen.
     const verdict = document.querySelector('.mf .verdict')!
     expect(verdict.textContent).toBe('live')
-    expect(verdict.getAttribute('title')).toContain('current turn')
+    expect(verdict.getAttribute('title')).toContain('live process')
   })
 
   it('counts only the questions the operator can still act on', () => {

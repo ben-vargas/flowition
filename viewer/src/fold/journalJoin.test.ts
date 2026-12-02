@@ -452,3 +452,53 @@ describe('the event/journal projection boundary', () => {
     expect([...JOURNAL_DERIVED_FIELDS].sort()).toEqual(Object.keys(facts).sort())
   })
 })
+
+describe('atomic session thread-switch resetCum', () => {
+  const baseAt = (input: number, output: number) => keyedBase('k0', {
+    attempts: 0, usage: null, attemptUsage: null, durationMs: null,
+    resultPreview: null, resultBytes: null, resultTruncated: false,
+    sessionId: 'conv-A',
+    liveTokens: { input, output },
+    cumTokens: { input, output },
+  })
+
+  it('first-record session { resetCum, cum } banks new thread totals from zero instead of diffing old liveTokens', () => {
+    const p = project(EVENTS)
+    const delta = ingest([
+      { type: 'session', key: 'k0', sessionId: 'conv-B', resetCum: true, cum: { input: 130, output: 13 } },
+      { type: 'usage-cum', key: 'k0', cum: { input: 150, output: 15 } },
+    ])
+    applyJournalJoin(p, baseAt(100, 10), delta)
+    const agent = p.agents[0]!
+    expect(agent.sessionId).toBe('conv-B')
+    expect(agent.liveTokens).toEqual({ input: 150, output: 15 })
+    expect(agent.cumTokens).toEqual({ input: 250, output: 25 })
+  })
+
+  it('mid-delta session { resetCum, cum } preserves earlier delta growth and banks the new thread in full', () => {
+    const p = project(EVENTS)
+    const delta = ingest([
+      { type: 'usage-cum', key: 'k0', cum: { input: 110, output: 11 } },
+      { type: 'session', key: 'k0', sessionId: 'conv-B', resetCum: true, cum: { input: 130, output: 13 } },
+      { type: 'usage-cum', key: 'k0', cum: { input: 150, output: 15 } },
+    ])
+    applyJournalJoin(p, baseAt(100, 10), delta)
+    const agent = p.agents[0]!
+    expect(agent.sessionId).toBe('conv-B')
+    expect(agent.liveTokens).toEqual({ input: 150, output: 15 })
+    expect(agent.cumTokens).toEqual({ input: 260, output: 26 })
+  })
+
+  it('session { resetCum: true } without cum resets liveTokens to 0/0 so a lower subsequent report still banks', () => {
+    const p = project(EVENTS)
+    const delta = ingest([
+      { type: 'session', key: 'k0', sessionId: 'conv-B', resetCum: true },
+      { type: 'usage-cum', key: 'k0', cum: { input: 40, output: 4 } },
+    ])
+    applyJournalJoin(p, baseAt(100, 10), delta)
+    const agent = p.agents[0]!
+    expect(agent.sessionId).toBe('conv-B')
+    expect(agent.liveTokens).toEqual({ input: 40, output: 4 })
+    expect(agent.cumTokens).toEqual({ input: 140, output: 14 })
+  })
+})
