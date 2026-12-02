@@ -1,7 +1,7 @@
 # flowition — architecture
 
 Flowition is a deterministic multi-agent workflow engine. A workflow is a plain-JS module
-that composes real coding-agent CLIs — **claude, codex, amp, droid, opencode, pi, cursor, grok** —
+that composes real coding-agent CLIs — **claude, codex, amp, droid, opencode, pi, cursor, grok, agy** —
 with programmatic control flow. Flowition is both *invokable by* agents (CLI with `--json`,
 `--detach`, and an MCP stdio server) and an *invoker of* agents (each `agent()` call
 spawns a real CLI process); agents inside a run can call back into flowition (`flowition post`,
@@ -210,6 +210,7 @@ Each adapter declares capabilities and builds argv per turn:
 | pi       | pi-jsonl          | turn  | `pi --session-id <uuid>` (flowition-assigned) | prompt |
 | cursor   | cursor-jsonl      | turn  | `cursor-agent -p --resume <sid>` | prompt  |
 | grok     | claude-stream     | turn  | `grok --resume <sid>`       | native `--json-schema` |
+| agy      | agy-jsonl         | live  | `agy --conversation <id>`   | native `--json-schema` (object root; else prompt) |
 
 Parsers normalize each CLI's JSONL into: `session`, `text`, `reasoning`, `tool`,
 `tool-result`, `usage`, `result`, `error` (+ `turn-end` for amp, which runs turns
@@ -219,7 +220,7 @@ on `assistant stop_reason=end_turn` instead; + `warning` for codex, whose non-fa
 fail the turn or become the agent's current tool).
 
 `spec.system` rides a native flag where the CLI has one (claude/droid/pi:
-`--append-system-prompt`; grok: `--rules`); amp, codex, opencode, and cursor have none, so their builders
+`--append-system-prompt`; grok: `--rules`); amp, codex, opencode, cursor, and agy have none, so their builders
 prepend a delimited `[system instructions] … [task]` preamble to the prompt of
 the first turn of a fresh session only — resume turns (schema correction,
 queued-mail follow-ups, cross-run continuation) continue a session that already
@@ -230,10 +231,26 @@ encodes effort into the model id itself (`gpt-5.6-sol-xhigh`) and has no flag:
 its `validateSpec` rejects `effort` at `agent()` time rather than dropping it.
 Grok's `--reasoning-effort` accepts only `low|medium|high|xhigh`; the adapter
 maps `none`/`minimal` → `low`, `max` → `xhigh`, and omitted effort → `high`.
+Agy's `--effort` accepts `low|medium|high|xhigh|max`; the adapter maps
+`none`/`minimal` → `low`, passes the rest through, and passes NO `--effort`
+when `spec.effort` is unset (no per-call effort and no run-wide `--effort`
+default). Effort-suffixed model slugs (`gemini-4-carbon-low`) already encode
+effort, so the adapter also omits `--effort` whenever the model id ends in
+`-(low|medium|high|xhigh|max)` — even under a run-wide `--effort` — to avoid
+agy's conflict error. Per-model caps still apply (carbon up to `high`,
+neon/hydrogen up to `xhigh`), and fixed-effort models such as
+`gemini-pro-orchestrator*` reject `--effort` outright, so a run-level `--effort`
+must not be set when targeting them.
 
-**Steering semantics.** `steer: 'live'` (claude, amp): user messages are injected as
+`spec.schema` on agy is native only for an object root: `agy --json-schema`
+enforces schemas whose root is `"type": "object"` (`structured_output`). Any
+other root — array, primitive, type union, root `anyOf`, typeless — falls back
+automatically to the prompt contract, engine-side validation, and the
+corrective resume turn, exactly as on a prompt-mode adapter.
+
+**Steering semantics.** `steer: 'live'` (claude, amp, agy): user messages are injected as
 stream-json lines on the running process's stdin, and when stdin closes is
-protocol-specific because the two CLIs consume mid-turn messages differently
+protocol-specific because the CLIs consume mid-turn messages differently
 (issue #3). claude emits ONE `result` per TURN: a message injected mid-turn is
 coalesced into the running turn and never gets a result of its own, so the
 parsed terminal result settles the whole outstanding count — it answers the
@@ -247,7 +264,16 @@ queued and run as its own turn, each closing with its own
 `stop_reason=end_turn`, and amp exits only once the assistant is done AND stdin
 is closed (owner's manual appendix, checked 2026-08-18) — so a per-message
 counter of `turn-end` events decides when stdin closes, and a message buffered
-at EOF still runs before exit. If a live-steer process exits with messages
+at EOF still runs before exit. agy (`agy-jsonl`, lines shaped
+`{"event":"user","message":{"content":…}}`) does not coalesce either: each
+message queued mid-turn runs as its own sequential turn in the same process and
+closes with its own `result` event, so agy uses the same per-message accounting
+keyed on `result`, and a message landing after the last result rides an
+`agy --conversation <id>` follow-up turn. An agy steer is written to the open
+stdin framed as an orchestrator update, so the in-process turn it triggers
+produces an updated FINAL answer rather than a conversational reply; each
+successful turn acknowledges its own mail immediately, and a later failure
+requeues only the steers still unanswered. If a live-steer process exits with messages
 still counted outstanding but a valid result that post-dates every injection,
 the result is accepted and the unanswered messages are requeued for a
 follow-up turn (a possible duplicate delivery beats discarding a completed
@@ -342,8 +368,8 @@ Run dir: `$FLOWITION_HOME/runs/<flo_id>/` (default `~/.flowition`):
   to finish instead of exiting, and takes the run if it comes back.
 - `journal.jsonl` — resume log: `meta` (fileHash/graphHash/args/seed/defaults/
   budgetTotal/keyVersion), `started`, `session` (provider session id per agent
-  key), `usage-cum` (running-total usage snapshots: the provider thread's
-  cumulative totals for codex, the job's own per-event running totals for the
+  key, with optional `resetCum`/`cum` for atomic thread-switch usage resets), `usage-cum` (running-total usage snapshots: the provider thread's
+  cumulative totals for codex and agy, the job's own per-event running totals for the
   other adapters — crash-window spend is recomputed from them on load),
   `mail`/`mail-done` (origin-tagged steering messages — workflow-origin ones
   carry their `sender` branch, `callsite` position, and per-(agent, sender,
@@ -513,7 +539,11 @@ observed. A result synthesized from partial output of a crashed process (termina
 event never seen, nonzero exit) is refused rather than cached as success; opencode,
 whose terminal signal *is* clean EOF, requires exit code 0. Codex reports
 thread-cumulative usage each turn: flowition journals the baseline and charges only
-deltas, and never double-counts `cached_input_tokens` (a subset of input). The
+deltas, and never double-counts `cached_input_tokens` (a subset of input). Agy
+is cumulative the same way — its usage totals span every turn of the
+conversation, across resumed processes — and is charged by the same
+baseline-and-delta path, with input = `input_tokens` + `cache_read_tokens` and
+output = `output_tokens` (which already includes `thinking_tokens`). The
 other adapters report per-event usage; flowition journals their job-level running
 totals as `usage-cum` records too — one line per usage event, with a `{0,0}`
 reset whenever an attempt restarts the totals from zero (mirroring the codex

@@ -31,7 +31,7 @@ A workflow is a plain-JS ES module:
 agent(prompt, opts) -> Promise<string | object>
   Spawns a real CLI agent. Returns final text, or the validated object when opts.schema
   (a JSON Schema) is set. opts:
-    adapter   'claude' | 'codex' | 'amp' | 'droid' | 'opencode' | 'pi' | 'cursor' | 'grok' | 'mock'
+    adapter   'claude' | 'codex' | 'amp' | 'droid' | 'opencode' | 'pi' | 'cursor' | 'grok' | 'agy' | 'mock'
               (default: the run's --adapter)
     model     model id for that CLI. amp has no model flag: for amp, model (or mode)
               selects an *agent mode* — builtin low/medium/high/ultra or any custom
@@ -41,17 +41,30 @@ agent(prompt, opts) -> Promise<string | object>
     effort    'none'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max' — mapped per adapter
               (on amp, effort picks a builtin mode unless model/mode is given;
               grok maps onto --reasoning-effort low|medium|high|xhigh —
-              none/minimal→low, max→xhigh — and omitted effort defaults to high).
+              none/minimal→low, max→xhigh — and omitted effort defaults to high;
+              agy maps onto --effort: none/minimal→low, and low|medium|high|xhigh|max
+              pass through. With no effort set — per call or run-wide --effort —
+              the flag is omitted. A model id ending in -(low|medium|high|xhigh|max),
+              e.g. 'gemini-4-carbon-low', already encodes effort, so agy omits
+              --effort for it even under a run-wide --effort (agy errors on the
+              conflict). Per-model caps still apply (carbon tops out at high,
+              neon/hydrogen at xhigh), and fixed-effort models such as
+              gemini-pro-orchestrator* REJECT --effort — do not set a run-level
+              --effort when targeting them).
               cursor REJECTS effort — cursor encodes effort into the model id
               itself (e.g. 'gpt-5.6-sol-xhigh', 'claude-opus-4-8[effort=high]');
               \`cursor-agent --list-models\` lists the ids
     system    system prompt: a native flag on claude/droid/pi (--append-system-prompt)
               and grok (--rules);
-              amp/codex/opencode/cursor have no such flag, so flowition prepends it to the
+              amp/codex/opencode/cursor/agy have no such flag, so flowition prepends it to the
               first turn of a fresh session as a delimited [system instructions]/[task]
               preamble (session-resume follow-up turns already carry it)
-    schema    JSON Schema forced on the final answer (native on claude/codex/grok, prompt-
-              contract + validation + one corrective turn elsewhere). The built-in
+    schema    JSON Schema forced on the final answer (native on claude/codex/grok/agy, prompt-
+              contract + validation + one corrective turn elsewhere). agy's
+              --json-schema enforces only a schema whose root is "type": "object"
+              (structured_output); any other root — array, primitive, type union,
+              root anyOf, typeless — automatically falls back to the prompt
+              contract + validation + corrective resume turn. The built-in
               validator implements ONLY: type (incl. type arrays), required,
               properties, additionalProperties (boolean), items (single schema),
               enum, const, minimum, maximum, minLength, maxLength, minItems,
@@ -76,8 +89,13 @@ agent(prompt, opts) -> Promise<string | object>
 
 spawn(prompt, opts) -> { done: Promise, send(msg) }
   Like agent() but returns immediately with a steerable handle. send() live-injects
-  into claude/amp mid-run; for codex/droid/opencode/pi/cursor/grok it queues and is
+  into claude/amp/agy mid-run; for codex/droid/opencode/pi/cursor/grok it queues and is
   delivered as a session-resume follow-up turn after the current turn ends.
+  claude folds a live message into the turn it is running; amp and agy run it as
+  its own turn in the same process. On agy the steer rides the open stdin framed
+  as an orchestrator update, so that extra turn produces an updated FINAL answer
+  (its reply becomes the agent's result); each successful turn acknowledges its
+  own mail immediately, and a later failure requeues only the unanswered steers.
   Delivery is deliver-or-declare: if the provider session cannot take a follow-up
   turn, queued messages are terminally declared undeliverable (journaled done +
   transcript drop notice) instead of delivered; live-injected messages are only
@@ -136,7 +154,7 @@ now() / random()                       deterministic; use instead of Date.now()/
   flowition run flow.workflow.js --detach     # background; then: flowition status/tail/result
   flowition resume <runId>                    # replay completed agents from the journal;
                                          # interrupted agents CONTINUE their provider
-                                         # session (claude/codex/amp/droid/opencode/pi/cursor/grok)
+                                         # session (claude/codex/amp/droid/opencode/pi/cursor/grok/agy)
   flowition run edited.workflow.js --seed-from <runId>
                                          # you EDITED the file (so resume refuses):
                                          # reuse the old run's completed agent results as

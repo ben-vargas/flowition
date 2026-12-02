@@ -11,18 +11,21 @@
 //   }
 //   validateSpec(spec)?       — optional; return an error string to reject a spec at agent() time
 //   build({spec, prompt, mode, sessionId, scratch}) -> {argv, stdin, keepOpen, tempFiles}
-//   userMessage(text)         — stdin line for live steering (claude-stream protocol)
+//   userMessage(text, spec?)  — stdin line for live steering (claude-stream / agy-jsonl protocols)
+//   supportsNativeSchema(s)?  — optional; false routes a native-schema adapter's schema
+//                               through the prompt contract instead (agy: root object only)
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import mock from './mock.js'
+import { schemaInstruction } from '../schema.js'
 
 const env = (n) => process.env[`FLOWITION_${n.toUpperCase()}_BIN`]
 
 const claudeUserMessage = (text) =>
   JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } })
 
-// amp, codex, opencode, and cursor have no system/append-system flag (verified) —
+// amp, codex, opencode, cursor, and agy have no system/append-system flag (verified) —
 // spec.system would be silently discarded. Prepend it to the prompt of the
 // FIRST turn of a fresh session as a delimited preamble; resume turns (schema
 // correction, queued-mail follow-ups, cross-run session continuation) carry it
@@ -347,7 +350,57 @@ const grok = {
   },
 }
 
-const ADAPTERS = { claude, codex, amp, droid, opencode, pi, cursor, grok, mock }
+// agy (Antigravity CLI, verified 1.5.22) headless: --input-format stream-json
+// keeps the session open on stdin and reads prompts EXCLUSIVELY from it — never
+// pass -p/--print (with no value it fails outright in 1.5.22, and given one it
+// greedily swallows the next flag as prompt text). Unlike claude it does not
+// coalesce a mid-turn stdin message into the running turn: each user message is
+// queued and run as its OWN turn with its own `result` event, and the process
+// exits at stdin EOF once the last buffered message is done — so live steering
+// uses per-message accounting (see agent-proc.js), and a steer's reply becomes
+// the agent's final answer (agySteerMessage frames it to say so).
+// --conversation <id> resumes. --json-schema coexists with the stream-json
+// formats but ONLY accepts a root `type: "object"` schema (array / primitive /
+// nullable-union / typeless / root-anyOf roots hard-exit 1) — supportsNativeSchema
+// gates it, and AgentJob falls back to the prompt contract for the rest. There
+// is no system-prompt flag (systemPreamble on fresh turns). Never pass --cwd:
+// AgentJob already spawn()s with cwd: spec.cwd. --effort accepts
+// low|medium|high|xhigh|max and is only passed when spec.effort is set AND the
+// model slug carries no effort suffix — fixed-effort models
+// (gemini-pro-orchestrator-neon) must not be overridden by a default, and an
+// effort-suffixed slug (gemini-4-carbon-low) plus --effort is rejected as a
+// conflict (a run-level --effort is also inherited by every agent).
+const AGY_EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/i
+const agyUserMessage = (text) => JSON.stringify({ event: 'user', message: { content: text } })
+const agySteerMessage = (text, spec) => {
+  let msg = 'Message from the orchestrator while you were working:\n- ' + text +
+    '\nIncorporate it and provide your updated final answer.'
+  if (spec?.schema && !agy.supportsNativeSchema(spec.schema)) msg += schemaInstruction(spec.schema)
+  return agyUserMessage(msg)
+}
+
+const agy = {
+  name: 'agy',
+  protocol: 'agy-jsonl',
+  bin: () => env('agy') || 'agy',
+  caps: { steer: 'live', resume: true, schema: 'native', selfSession: false, acceptsModel: true },
+  mapEffort: (e) => ({ none: 'low', minimal: 'low' }[e] ?? e),
+  // --json-schema accepts only a root object schema; anything else rides the prompt contract
+  supportsNativeSchema: (s) => s != null && typeof s === 'object' && !Array.isArray(s) && s.type === 'object',
+  build({ spec, prompt, mode, sessionId }) {
+    prompt = systemPreamble(spec, prompt, mode)
+    const argv = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--dangerously-skip-permissions']
+    if (mode === 'resume') argv.push('--conversation', sessionId)
+    if (spec.model) argv.push('--model', spec.model)
+    if (spec.effort && !(spec.model && AGY_EFFORT_SUFFIX.test(spec.model))) argv.push('--effort', this.mapEffort(spec.effort))
+    if (spec.schema && this.caps.schema === 'native' && this.supportsNativeSchema(spec.schema)) argv.push('--json-schema', JSON.stringify(spec.schema))
+    return { argv, stdin: agyUserMessage(prompt) + '\n', keepOpen: true, tempFiles: [] }
+  },
+  // live steers only (AgentJob.liveWrite); build() sends the prompt unframed
+  userMessage: agySteerMessage,
+}
+
+const ADAPTERS = { claude, codex, amp, droid, opencode, pi, cursor, grok, agy, mock }
 
 export function getAdapter(name) {
   const a = ADAPTERS[name]

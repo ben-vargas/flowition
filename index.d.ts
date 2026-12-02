@@ -93,6 +93,7 @@ export type AdapterName =
   | 'pi'
   | 'cursor'
   | 'grok'
+  | 'agy'
   | 'mock'
 
 /**
@@ -100,7 +101,10 @@ export type AdapterName =
  *
  * Adapters map these values to their own CLI flags or modes. Grok's CLI
  * accepts only `low|medium|high|xhigh`; `none`/`minimal` map to `low`, `max`
- * maps to `xhigh`, and omitted effort defaults to `high`. Cursor accepts no
+ * maps to `xhigh`, and omitted effort defaults to `high`. Agy (the Antigravity
+ * CLI) passes `--effort low|medium|high|xhigh|max`; `none`/`minimal` map to
+ * `low`, and omitted effort omits the flag so fixed-effort models and
+ * effort-suffixed model ids keep working. Cursor accepts no
  * effort at all — it encodes effort into the model id (for example
  * `gpt-5.6-sol-xhigh`), so an `effort` on a cursor agent is rejected at
  * `agent()` time.
@@ -169,15 +173,28 @@ export interface AgentOptions {
   /**
    * Portable reasoning-effort level, mapped by the selected adapter.
    *
-   * Grok defaults omitted effort to `high`. Cursor rejects this option —
-   * encode effort in the cursor model id instead.
+   * When omitted, the run-wide `--effort` default (if any) is inherited.
+   *
+   * Grok defaults omitted effort to `high`. Cursor rejects this option — encode
+   * effort in the cursor model id instead.
+   *
+   * Agy maps `none`/`minimal` to `low` and passes `low`, `medium`, `high`,
+   * `xhigh`, and `max` through as `--effort`; with no effort from this option
+   * or a run-wide default, `--effort` is omitted. A model id ending in
+   * `-low`, `-medium`, `-high`, `-xhigh`, or `-max` (e.g.
+   * `gemini-4-carbon-low`) already encodes effort, so agy omits `--effort` for
+   * it even under a run-wide default, avoiding agy's conflict error. Per-model
+   * caps still apply (carbon up to `high`, neon/hydrogen up to `xhigh`), and
+   * fixed-effort models such as `gemini-pro-orchestrator*` reject `--effort` —
+   * do not set a run-level `--effort` when targeting them.
    */
   effort?: Effort
   /**
    * System instructions.
    *
-   * Claude, droid, pi, and grok use native flags. Amp, codex, opencode, and
-   * cursor prepend these instructions only to the first turn of a fresh session.
+   * Claude, droid, pi, and grok use native flags. Amp, codex, opencode,
+   * cursor, and agy prepend these instructions only to the first turn of a
+   * fresh session.
    */
   system?: string
   /**
@@ -186,6 +203,11 @@ export interface AgentOptions {
    * Codex strict schema mode requires every property to appear in `required`;
    * represent optional fields with nullable types such as
    * `{ type: ['string', 'null'] }`.
+   *
+   * Agy enforces a schema natively (`--json-schema`, `structured_output`) only
+   * when its root is `"type": "object"`. Any other root — array, primitive,
+   * type union, root `anyOf`, or typeless — automatically falls back to
+   * Flowition's prompt contract, validation, and corrective resume turn.
    */
   schema?: JSONSchema
   /** Working directory in which the agent CLI runs. */
@@ -249,9 +271,14 @@ export interface SpawnHandle<Result = string | JSONValue> {
   /**
    * Sends steering mail.
    *
-   * Claude and amp can receive it during the current turn. Other real adapters
-   * queue it for a session-resume follow-up turn. `pending` means the handle
-   * accepted it before the agent was admitted.
+   * Claude, amp, and agy receive it on the running process: claude folds it
+   * into the current turn, while amp and agy run it as its own turn right
+   * after. Agy steers ride the open stdin framed as an orchestrator update, so
+   * that in-process turn produces an updated final answer; each successful
+   * turn acknowledges its own mail immediately, and a later failure requeues
+   * only the unanswered steers. Other real adapters queue it for a
+   * session-resume follow-up turn.
+   * `pending` means the handle accepted it before the agent was admitted.
    */
   send(message: string): SendVerdict
 }

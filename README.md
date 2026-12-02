@@ -8,7 +8,7 @@ for agent workflows.
 
 Deterministic multi-CLI agent workflow engine. Write a plain-JS file that
 orchestrates real coding-agent CLIs — **claude, codex, amp, droid, opencode, pi,
-cursor, grok** — with programmatic control flow, then run it, watch it, steer it mid-run, and
+cursor, grok, agy** — with programmatic control flow, then run it, watch it, steer it mid-run, and
 resume it after an interruption.
 
 ![flowition viewer — Timeline Gantt and run inbox for a completed 9-agent run](docs/screenshots/viewer-timeline-inbox.png)
@@ -40,7 +40,7 @@ anything you did not write.
 
 ## Why flowition
 
-- **Eight CLI families, one DSL.** Every `agent()` call picks its adapter;
+- **Nine CLI families, one DSL.** Every `agent()` call picks its adapter;
   schemas, steering, resume, transcripts, and budgets behave uniformly across all of them.
 - **Mid-run communication is first-class.** Steer a running agent from another
   terminal (`flowition send`), from workflow code (`spawn()` handles, `sendTo()`); the
@@ -66,6 +66,7 @@ anything you did not write.
   [opencode](https://opencode.ai),
   [cursor-agent](https://cursor.com/cli) (Cursor),
   [grok](https://x.ai) (Grok Build CLI),
+  [agy](https://antigravity.google) (Antigravity CLI),
   and pi.
   You only need the ones your workflows reference; `flowition doctor` reports which
   are found and what each supports.
@@ -330,6 +331,7 @@ global `npm i -g flowition` alone cannot provide this editor resolution.
 | pi       | turn     | `pi --session-id <uuid>`       | prompt      |
 | cursor   | turn     | `cursor-agent -p --resume <sid>` | prompt    |
 | grok     | turn     | `grok --resume <sid>`          | native      |
+| agy      | live     | `agy --conversation <id>`      | native (object root; else prompt) |
 
 *Live* steering injects your message into the running process's stdin. *Turn*
 steering queues it and delivers it as a session-resume follow-up turn when the
@@ -345,6 +347,33 @@ One grok quirk: grok 1.0.3 `--reasoning-effort` accepts only
 `low|medium|high|xhigh`. flowition maps `none`/`minimal` → `low` and
 `max` → `xhigh`; omitted effort passes `--reasoning-effort high`.
 
+One agy quirk: agy (the Antigravity CLI) steers live but does not fold a
+mid-turn message into the running turn — each message you send runs as its own
+turn in the same process, in order, and a message that arrives after the last
+result rides an `agy --conversation <id>` follow-up turn. A live steer rides
+the open stdin framed as an orchestrator update, so that extra turn produces an
+updated final answer (its reply becomes the agent's result); each successful
+turn acknowledges its own mail immediately once the running process confirms its
+conversation ID (a process that has not confirmed an ID defers acknowledgment
+until either an ID arrives or the completed result is journaled), and a later
+failure requeues only steers not yet acknowledged (so a failure in an
+unconfirmed or sessionless process requeues everything from that attempt). An
+error result is sticky for the process: a steer
+already buffered on stdin when an earlier turn failed may still run, but its
+reply never stands in for the failed task — that steer is requeued too and
+rides the resumed attempt. agy has no system-prompt flag, so `system` is prepended
+to the first turn of a fresh session.
+
+agy effort: `effort` maps onto `--effort` — `none`/`minimal` → `low`, and
+`low|medium|high|xhigh|max` pass through. With no effort set (per call or
+run-wide `--effort`), the flag is omitted. A model id ending in
+`-(low|medium|high|xhigh|max)`, such as `gemini-4-carbon-low`, already encodes
+effort, so flowition omits `--effort` for it even under a run-wide `--effort`
+(agy errors on the conflict). Per-model caps still apply — carbon supports up
+to `high`, neon/hydrogen up to `xhigh` — and fixed-effort models such as
+`gemini-pro-orchestrator*` reject `--effort`: do not set a run-level `--effort`
+when targeting them.
+
 One amp quirk: amp selects *agent modes* (bundled model + prompt + tools), not
 models. On amp, `model`/`mode` resolves against the builtin modes
 (low/medium/high/ultra) and any custom modes installed as amp plugins, by key
@@ -352,9 +381,12 @@ or label; `flowition doctor` lists what's discovered.
 
 ### Structured output
 
-`schema` uses the CLI's native mechanism where one exists (claude and grok
+`schema` uses the CLI's native mechanism where one exists (claude, grok, and agy
 `--json-schema`, codex `--output-schema`) and an appended output-contract block
-plus loose JSON parsing elsewhere. All modes re-validate client-side; a failure
+plus loose JSON parsing elsewhere. agy's `--json-schema` enforces only schemas
+with a root `"type": "object"` (`structured_output`); any other root — array,
+primitive, type union, root `anyOf`, typeless — automatically falls back to the
+prompt contract, validation, and corrective resume turn. All modes re-validate client-side; a failure
 triggers one corrective follow-up turn in the same session before the agent
 fails with `schema_invalid`. The built-in validator implements a documented
 subset of JSON Schema (`type`, `required`, `properties`, `additionalProperties`,
@@ -461,7 +493,7 @@ control socket, and result; the layout is documented in
 ## Security
 
 **Flowition does no sandboxing in this phase.** Every adapter is run with its most
-permissive flags — `--dangerously-skip-permissions` (claude),
+permissive flags — `--dangerously-skip-permissions` (claude, agy),
 `--dangerously-bypass-approvals-and-sandbox` (codex),
 `--skip-permissions-unsafe` (droid), `--auto` (opencode), `--force` (cursor),
 `--always-approve --permission-mode bypassPermissions` (grok),

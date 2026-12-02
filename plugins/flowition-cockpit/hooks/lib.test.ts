@@ -38,6 +38,7 @@ import {
   parseStatus,
   placeholder,
   statusLine,
+  steerHint,
   transitions,
 } from './lib'
 
@@ -506,4 +507,18 @@ describe('review loop round 1 (gpt-6.1-sol)', () => {
     const stale = reconcileWorkers([{ ...worker, outputTokens: 20, lastOutputAt: 12 }], lanes)
     expect(lifetimeWorkers(stale, lanes)[0]?.outputTokens).toBe(100)
   })
+})
+
+test('the steer hint says live for the adapters that take stdin mid-turn, queued for the rest', async () => {
+  for (const live of ['claude', 'mock']) expect(steerHint(live)).toBe('Delivered live, into the turn it is running.')
+  for (const turn of ['codex', 'droid', 'opencode', 'pi', 'cursor', 'grok', null]) expect(steerHint(turn)).toContain('Queued')
+})
+
+test('the agy and amp steer hint says extra turn on stdin, never into the running turn and never queued', async () => {
+  for (const adapter of ['agy', 'amp']) {
+    const hint = steerHint(adapter)
+    expect(hint).toBe('Delivered on stdin: runs as an extra turn in the same process, and its reply becomes this agent’s result.')
+    expect(hint).not.toContain('into the turn it is running')
+    expect(hint).not.toContain('Queued')
+  }
 })

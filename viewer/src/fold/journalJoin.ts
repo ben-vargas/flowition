@@ -56,6 +56,7 @@ interface DeltaFacts extends JournalFacts {
    * base's banked total. Idempotent, because the delta is monotonic and `combine` is pure.
    */
   cumFirst: LiveTokens | null
+  cumFirstReset: boolean
   cumChain: LiveTokens
   index: number | null
 }
@@ -150,6 +151,7 @@ function blankDelta(): DeltaFacts {
     hasSession: false,
     hasLiveTokens: false,
     cumFirst: null,
+    cumFirstReset: false,
     cumChain: { input: 0, output: 0 },
     index: null,
   }
@@ -227,11 +229,26 @@ export function ingestJournalRecord(delta: JournalDelta, record: unknown): Journ
       }
       break
     }
-    case 'session':
+    case 'session': {
       if (!key) break
-      entry(delta, key).sessionId = typeof rec.sessionId === 'string' ? rec.sessionId : null
-      entry(delta, key).hasSession = true
+      const facts = entry(delta, key)
+      facts.sessionId = typeof rec.sessionId === 'string' ? rec.sessionId : null
+      facts.hasSession = true
+      if (rec.resetCum) {
+        const cum = rec.cum as LiveTokens | undefined
+        const next = { input: Math.max(0, num(cum?.input)), output: Math.max(0, num(cum?.output)) }
+        if (!facts.hasLiveTokens) {
+          facts.cumFirst = next
+          facts.cumFirstReset = true
+        } else {
+          facts.cumChain.input += next.input
+          facts.cumChain.output += next.output
+        }
+        facts.liveTokens = next
+        facts.hasLiveTokens = true
+      }
       break
+    }
     case 'usage-cum': {
       if (!key) break
       const facts = entry(delta, key)
@@ -421,7 +438,7 @@ function combine(base: JournalFacts | undefined, d: DeltaFacts | undefined): Jou
  */
 function chainCum(base: JournalFacts | undefined, d: DeltaFacts): LiveTokens | null {
   if (!d.cumFirst) return base?.cumTokens ?? null
-  const prev = base?.liveTokens ?? { input: 0, output: 0 }
+  const prev = d.cumFirstReset ? { input: 0, output: 0 } : base?.liveTokens ?? { input: 0, output: 0 }
   const banked = base?.cumTokens ?? { input: 0, output: 0 }
   return {
     input: banked.input + d.cumChain.input + Math.max(0, d.cumFirst.input - prev.input),

@@ -6,7 +6,8 @@
  * composer to show it verbatim. The five the engine can produce today
  * (src/viewer/control-bridge.js:85, from src/agent-proc.js:151–177 and src/engine.js:1159):
  *
- *   live      — written into the agent's current turn; the model has it now
+ *   live      — written to the agent's live process (claude folds it into the current
+ *               turn; amp and agy run it as its own turn right after)
  *   queued    — held in the agent's mail queue; it arrives on the agent's next turn
  *   replayed  — replay-suppressed: this exact delivery already happened before the
  *               interruption, so nothing new was sent (and nothing was journaled twice)
@@ -39,7 +40,7 @@ const TABLE: Record<SendVerdict, { tone: VerdictTone; label: string; detail: str
   live: {
     tone: 'delivered',
     label: 'live',
-    detail: 'delivered into the agent’s current turn',
+    detail: 'delivered into the agent’s live process',
   },
   queued: {
     tone: 'waiting',

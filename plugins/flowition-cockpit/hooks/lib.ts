@@ -799,11 +799,13 @@ export function fmtClock(t: number): string {
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':')
 }
 
-/** How a message reaches a running agent of this adapter. */
-export const steerHint = (adapter: string | null): string =>
-  adapter === 'claude' || adapter === 'amp' || adapter === 'mock'
-    ? 'Delivered live, into the turn it is running.'
-    : 'Queued: it runs as an extra turn after the current one, and the reply to that turn becomes this agent’s result.'
+/** How a message reaches a running agent of this adapter. agy and amp read stdin
+ * live but run each message as its own turn; claude folds it into the running turn. */
+export const steerHint = (adapter: string | null): string => {
+  if (adapter === 'agy' || adapter === 'amp') return 'Delivered on stdin: runs as an extra turn in the same process, and its reply becomes this agent’s result.'
+  if (adapter === 'claude' || adapter === 'mock') return 'Delivered live, into the turn it is running.'
+  return 'Queued: it runs as an extra turn after the current one, and the reply to that turn becomes this agent’s result.'
+}
 
 // ---- timeline and phases ---------------------------------------------------------
 

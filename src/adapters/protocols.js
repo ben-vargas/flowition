@@ -13,9 +13,11 @@
 // runs tools in parallel. Ids are OPAQUE and ADAPTER-SCOPED: claude/amp/grok, codex,
 // opencode and cursor carry the protocol's own id; droid and pi have no id in their wire format,
 // so the parser synthesizes one and pairs the halves FIFO (the only information those
-// protocols give). Synthesized ids are prefixed with the caller's `idSeed` (the turn
-// ordinal — a parser instance lives for exactly one turn) so a multi-turn transcript
-// never reuses an id across attempts.
+// protocols give). agy has no tool-call id either, but every step carries a
+// conversation-unique step_index, so its ids are synthesized from that (non-positional).
+// Synthesized ids are prefixed with the caller's `idSeed` (the turn ordinal — a parser
+// instance lives for exactly one turn) so a multi-turn transcript never reuses an id
+// across attempts.
 
 // Empty-reasoning policy (uniform across every parser): a FINAL reasoning block whose
 // text is empty is emitted as {k:'reasoning', text:'', redacted:true} — Claude Code
@@ -407,12 +409,194 @@ class CursorJsonlParser {
   finish() { return [] }
 }
 
-// opts.idSeed — namespace for ids this parser has to synthesize (droid/pi). The
+// agy tool/subagent step: a terminal state closes it; anything else opens it
+const AGY_STEP_TERMINAL = new Set(['DONE', 'ERROR', 'FAILED', 'CANCELED', 'CANCELLED', 'INTERRUPTED'])
+const agyErrorText = (e) => typeof e === 'string' ? e
+  : isRecord(e) ? (typeof e.message === 'string' && e.message ? (typeof e.type === 'string' && e.type ? `${e.type}: ${e.message}` : e.message) : JSON.stringify(e))
+    : ''
+const agyOutput = (v) => typeof v === 'string' ? v : v != null ? JSON.stringify(v) : undefined
+
+class AgyJsonlParser {
+  // agy (Antigravity CLI) --output-format stream-json: NDJSON keyed by `event` —
+  // init / step_update / result, dispatched STRICTLY on `event` (an unknown or
+  // missing event is ignored even if it carries a result-shaped payload). One
+  // parser lives for one PROCESS, which under --input-format stream-json may
+  // run several turns (each stdin user message is its own turn with its own
+  // `result`): per-turn scratch (fallback text, indexless redaction marker,
+  // indexless FIFO ids) resets at every turn boundary, and sawTerminal tracks
+  // the CURRENT turn — a user_input step opens a new turn and clears it, so a
+  // process that dies mid-turn-2 reads as truncated even after turn 1's result.
+  // step_index is unique within the conversation, so it is the tool id
+  // (namespaced by idSeed) and its dedupe state (openedTools, reasoningSteps)
+  // deliberately persists across turns; a step without one falls back to
+  // ToolIds FIFO. agy emits fast tools ONE-SHOT (state DONE with no prior
+  // ACTIVE) — both halves are synthesized from that single update.
+  // result.usage is conversation-CUMULATIVE (across turns and --conversation
+  // resumes), with input_tokens excluding cache_read_tokens and output_tokens
+  // already including thinking_tokens. A startup / 0-turn error envelope
+  // (unknown --conversation, bad /model) reports all-zero usage — that is "no
+  // report", never a reset of the running totals, so it emits no usage event.
+  constructor(opts = {}) {
+    this.prefix = opts.idSeed ? String(opts.idSeed) + '-' : ''
+    this.ids = new ToolIds(opts.idSeed)
+    this.session = null
+    this.turnText = ''
+    this.turnRedactedEmitted = false // indexless thinking already surfaced this turn
+    this.openedTools = new Map() // step_index -> { id, done }
+    this.reasoningSteps = new Set() // step_indexes that streamed thinking or got a marker
+    this.sawTerminal = false
+    this.terminalRequired = true
+  }
+  // the FIRST conversation id seen wins for this parser (one process = one
+  // conversation) — a later line can never re-point the session
+  sessionEvent(id, model, out) {
+    if (this.session !== null || typeof id !== 'string' || !id) return
+    this.session = id
+    out.push({ k: 'session', id, ...(typeof model === 'string' && model ? { model } : {}) })
+  }
+  // one tool-like step (tool or subagent): opens once per step_index, closes once
+  pairedStep(s, name, input, done, isError, output, out) {
+    const idx = Number.isInteger(s.step_index) ? s.step_index : null
+    if (idx == null) {
+      // no step_index: positional fallback — close the oldest open call of this
+      // name, or synthesize both halves for a one-shot completion
+      let id
+      if (!done || !this.ids.outstanding.some((o) => o.name === name)) {
+        id = this.ids.begin(undefined, name)
+        out.push({ k: 'tool', name, input, id })
+      }
+      if (done) {
+        id = this.ids.end(undefined, name)
+        out.push({ k: 'tool-result', name, output: output ?? '', isError, ...(id !== undefined ? { toolUseId: id } : {}) })
+      }
+      return
+    }
+    let st = this.openedTools.get(idx)
+    if (!st) {
+      st = { id: `${this.prefix}step-${idx}`, done: false }
+      this.openedTools.set(idx, st)
+      out.push({ k: 'tool', name, input, id: st.id })
+    }
+    if (done && !st.done) {
+      st.done = true
+      out.push({ k: 'tool-result', name, output: output ?? '', isError, toolUseId: st.id })
+    }
+  }
+  resetTurn() {
+    this.turnText = ''
+    this.turnRedactedEmitted = false
+  }
+  push(m) {
+    const out = []
+    if (!isRecord(m)) return out
+    if (m.event === 'init') {
+      const init = isRecord(m.init) ? m.init : {}
+      this.sessionEvent(wireId(m.conversation_id, init.conversation_id), init.model, out)
+      return out
+    }
+    if (m.event === 'step_update') {
+      if (!isRecord(m.step_update)) return out
+      const s = m.step_update
+      this.sessionEvent(wireId(m.conversation_id, s.conversation_id), undefined, out)
+      if (s.step_type === 'user_input') {
+        // a new turn begins: its completion has not been seen yet
+        this.resetTurn()
+        this.sawTerminal = false
+        return out
+      }
+      if (s.step_type === 'agent_response') {
+        const indexed = Number.isInteger(s.step_index)
+        let emittedThinking = false
+        if (typeof s.thinking_delta === 'string' && s.thinking_delta) {
+          emittedThinking = true
+          if (indexed) this.reasoningSteps.add(s.step_index)
+          else this.turnRedactedEmitted = true
+          out.push({ k: 'reasoning', text: s.thinking_delta })
+        }
+        if (typeof s.text_delta === 'string' && s.text_delta) {
+          this.turnText += s.text_delta
+          out.push({ k: 'text', text: s.text_delta })
+        }
+        // thinking happened but its text was never streamed — record it as a
+        // redaction marker (uniform empty-reasoning policy), once per step (or,
+        // without a step_index, once per turn)
+        const u = isRecord(s.usage) ? s.usage : {}
+        if (s.state === 'DONE' && tokens(u.thinking_tokens) > 0) {
+          const seen = emittedThinking || (indexed ? this.reasoningSteps.has(s.step_index) : this.turnRedactedEmitted)
+          if (!seen) {
+            if (indexed) this.reasoningSteps.add(s.step_index)
+            else this.turnRedactedEmitted = true
+            out.push(reasoning(''))
+          }
+        }
+        return out
+      }
+      const done = typeof s.state === 'string' && AGY_STEP_TERMINAL.has(s.state)
+      if (s.step_type === 'tool' || isRecord(s.tool_info)) {
+        const info = isRecord(s.tool_info) ? s.tool_info : {}
+        const name = wireId(s.tool_name, info.name) ?? 'tool'
+        const errText = agyErrorText(info.error)
+        const isError = !!errText || (done && s.state !== 'DONE')
+        const output = done ? (agyOutput(info.output) ?? (isError ? errText || `status ${s.state}` : '')).slice(0, 4000) : undefined
+        this.pairedStep(s, name, JSON.stringify(info.parameters ?? {}).slice(0, 2000), done, isError, output, out)
+        return out
+      }
+      if (isRecord(s.subagent_info)) {
+        const { output: subOut, result: subResult, response: subResponse, error: subError, ...rest } = s.subagent_info
+        const errText = agyErrorText(subError)
+        const isError = !!errText || (done && s.state !== 'DONE')
+        let output
+        if (done) {
+          const explicit = agyOutput(subOut ?? subResult ?? subResponse)
+          // no explicit output: the completion's remaining details (e.g.
+          // { subagents: [{ type_name, role, conversation_id, log_uri, … }] })
+          // are the only record of what ran — surface them, never ''
+          output = (explicit || (isError ? errText || `status ${s.state}` : Object.keys(rest).length ? JSON.stringify(rest) : '')).slice(0, 4000)
+        }
+        this.pairedStep(s, 'subagent', JSON.stringify(rest).slice(0, 2000), done, isError, output, out)
+        return out
+      }
+      // checkpoint / finish / system_message / unknown step types carry nothing to surface
+      return out
+    }
+    if (m.event === 'result') {
+      if (!isRecord(m.result)) return out
+      const r = m.result
+      this.sawTerminal = true
+      this.sessionEvent(wireId(m.conversation_id, r.conversation_id), undefined, out)
+      if (isRecord(r.usage)) {
+        const input = tokens(r.usage.input_tokens) + tokens(r.usage.cache_read_tokens)
+        const output = tokens(r.usage.output_tokens)
+        if (input > 0 || output > 0) out.push({ k: 'usage', input, output, cumulative: true })
+      }
+      // only an explicit SUCCESS with no error is a success — ERROR, CANCELED,
+      // INTERRUPTED, INVALID, a still-WAITING/RUNNING status, or a missing one is not
+      const errText = agyErrorText(r.error)
+      const isError = r.status !== 'SUCCESS' || !!errText
+      const text = isError
+        ? errText || (typeof r.response === 'string' && r.response ? r.response : `status ${r.status ?? 'unknown'}`)
+        : typeof r.response === 'string' && r.response ? r.response : this.turnText
+      out.push({ k: 'result', text, ...(r.structured_output != null ? { structured: r.structured_output } : {}), isError })
+      // turn boundary: per-turn scratch resets, and an indexless call left open
+      // by this turn can never be closed by a later turn's step (ids.n stays
+      // monotonic, so synthesized ids never repeat). step_index-keyed dedupe
+      // persists — the index is conversation-unique.
+      this.resetTurn()
+      this.ids.outstanding.length = 0
+      return out
+    }
+    return out
+  }
+  finish() { return [] }
+}
+
+// opts.idSeed — namespace for ids this parser has to synthesize (droid/pi/agy). The
 // caller passes the turn ordinal; protocols with their own ids ignore it.
 export function makeParser(protocol, opts = {}) {
   switch (protocol) {
     case 'claude-stream': return new ClaudeStreamParser(opts)
     case 'claude-stream-eof': return new ClaudeStreamParser({ ...opts, turnEnd: true })
+    case 'agy-jsonl': return new AgyJsonlParser(opts)
     case 'codex-jsonl': return new CodexJsonlParser(opts)
     case 'cursor-jsonl': return new CursorJsonlParser(opts)
     case 'droid-jsonl': return new DroidJsonlParser(opts)

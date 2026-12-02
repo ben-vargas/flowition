@@ -18,7 +18,7 @@ describe('§7.2 delivery verdicts', () => {
   })
 
   it('reads each verdict the way the engine means it', () => {
-    expect(describeVerdict('live').detail).toContain('current turn')
+    expect(describeVerdict('live').detail).toContain('live process')
     expect(describeVerdict('queued').detail).toContain('next turn')
     expect(describeVerdict('replayed').detail).toContain('replay-suppressed')
     // §7.2: "`dropped` renders amber with 'agent already settled'".

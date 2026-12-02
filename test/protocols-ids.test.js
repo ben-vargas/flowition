@@ -270,6 +270,115 @@ test('E11 pi: interleaved tool executions pair by name before falling back to FI
   assert.equal(explicit.push({ type: 'tool_execution_end', toolCallId: 'c1', result: 'x' })[0].toolUseId, 'c1')
 })
 
+// ── agy-jsonl: ids synthesized from the conversation-unique step_index ─────
+//
+// agy's wire format has no tool-call id, but every step_update carries a
+// step_index that is unique within the conversation — so unlike droid/pi the
+// synthesized id is NON-positional: each half names its own step.
+
+const agyTool = (step_index, state, name, extra = {}) => ({
+  event: 'step_update', conversation_id: 'conv-1',
+  step_update: { step_type: 'tool', step_index, state, tool_name: name, tool_info: { name, parameters: { n: step_index }, ...extra } },
+})
+
+test('E11 agy-jsonl: parallel tools completing out of order pair by step_index, not position', () => {
+  const parser = makeParser('agy-jsonl', { idSeed: 't1' })
+  parser.push({ event: 'init', conversation_id: 'conv-1', init: {} })
+  // three tools opened back to back (parallel), then completed REVERSED with one error
+  const calls = [
+    ...parser.push(agyTool(5, 'ACTIVE', 'view_file')),
+    ...parser.push(agyTool(6, 'ACTIVE', 'run_command')),
+    ...parser.push(agyTool(7, 'ACTIVE', 'grep_search')),
+  ]
+  assert.deepEqual(toolsOf(calls).map((e) => [e.name, e.id]),
+    [['view_file', 't1-step-5'], ['run_command', 't1-step-6'], ['grep_search', 't1-step-7']])
+  const done = [
+    ...parser.push(agyTool(7, 'DONE', 'grep_search', { error: { type: 'NO_MATCH', message: 'no matches' } })),
+    ...parser.push(agyTool(6, 'DONE', 'run_command', { output: 'a.txt\n' })),
+    ...parser.push(agyTool(5, 'DONE', 'view_file', { output: 'hello' })),
+  ]
+  assert.deepEqual(toolsOf(done), [], 'a DONE for an opened step never re-emits its tool half')
+  assert.deepEqual(resultsOf(done).map((e) => [e.toolUseId, e.output, e.isError]), [
+    ['t1-step-7', 'NO_MATCH: no matches', true],
+    ['t1-step-6', 'a.txt\n', false],
+    ['t1-step-5', 'hello', false],
+  ])
+  // join by id: every call finds exactly its own result
+  const byId = new Map(resultsOf(done).map((r) => [r.toolUseId, r]))
+  for (const c of toolsOf(calls)) assert.ok(byId.has(c.id), c.id)
+  assert.equal(byId.get('t1-step-5').output, 'hello')
+})
+
+test('E11 agy-jsonl: one-shot DONE interleaved with open parallel calls synthesizes both halves under its own id', () => {
+  const parser = makeParser('agy-jsonl', { idSeed: 't1' })
+  const a = parser.push(agyTool(10, 'ACTIVE', 'run_command'))
+  // a fast tool completes one-shot while step 10 is still running — it must not
+  // steal step 10's pairing (the positional FIFO mistake)
+  const fast = parser.push(agyTool(11, 'DONE', 'run_command', { output: 'fast' }))
+  assert.deepEqual(fast.filter((e) => e.k !== 'session').map((e) => [e.k, e.id ?? e.toolUseId]),
+    [['tool', 't1-step-11'], ['tool-result', 't1-step-11']])
+  const slow = parser.push(agyTool(10, 'DONE', 'run_command', { output: 'slow' }))
+  assert.deepEqual(slow.map((e) => [e.k, e.toolUseId, e.output]), [['tool-result', 't1-step-10', 'slow']])
+  assert.equal(toolsOf(a)[0].id, 't1-step-10')
+})
+
+test('E11 agy-jsonl: repeated ACTIVE updates for one step emit its tool half exactly once', () => {
+  const parser = makeParser('agy-jsonl', { idSeed: 't3' })
+  const evs = []
+  for (let i = 0; i < 4; i++) evs.push(...parser.push(agyTool(2, 'ACTIVE', 'run_command')))
+  evs.push(...parser.push(agyTool(2, 'DONE', 'run_command', { output: 'ok' })))
+  evs.push(...parser.push(agyTool(2, 'DONE', 'run_command', { output: 'ok' })))
+  assert.deepEqual(toolsOf(evs).map((e) => e.id), ['t3-step-2'])
+  assert.deepEqual(resultsOf(evs).map((e) => e.toolUseId), ['t3-step-2'])
+})
+
+test('E11 agy-jsonl: the idSeed namespaces step ids per turn; a missing step_index falls back to FIFO', () => {
+  // step_index is conversation-unique, but a parser lives for ONE turn (process)
+  // and the transcript spans every turn — the seed keeps a resumed process that
+  // re-reports a step_index from colliding with an earlier attempt's id
+  const turn1 = makeParser('agy-jsonl', { idSeed: 't1' })
+  const turn2 = makeParser('agy-jsonl', { idSeed: 't2' })
+  assert.equal(toolsOf(turn1.push(agyTool(4, 'ACTIVE', 'x')))[0].id, 't1-step-4')
+  assert.equal(toolsOf(turn2.push(agyTool(4, 'ACTIVE', 'x')))[0].id, 't2-step-4')
+  // seedless (a direct makeParser call) still produces ids, just unnamespaced
+  assert.equal(toolsOf(makeParser('agy-jsonl').push(agyTool(4, 'ACTIVE', 'x')))[0].id, 'step-4')
+
+  // no usable step_index: positional fallback via ToolIds, same-name first
+  const p = makeParser('agy-jsonl', { idSeed: 't1' })
+  const noIdx = (state, name, extra) => {
+    const m = agyTool(0, state, name, extra)
+    delete m.step_update.step_index
+    return m
+  }
+  const read = toolsOf(p.push(noIdx('ACTIVE', 'view_file')))[0]
+  const bash = toolsOf(p.push(noIdx('ACTIVE', 'run_command')))[0]
+  assert.deepEqual([read.id, bash.id], ['t1-tool1', 't1-tool2'])
+  assert.equal(resultsOf(p.push(noIdx('DONE', 'run_command', { output: 'ls' })))[0].toolUseId, 't1-tool2')
+  assert.equal(resultsOf(p.push(noIdx('DONE', 'view_file', { output: 'x' })))[0].toolUseId, 't1-tool1')
+  // a one-shot DONE with nothing open synthesizes both halves under one id
+  const shot = p.push(noIdx('DONE', 'grep_search', { output: 'hit' }))
+  assert.deepEqual(shot.map((e) => [e.k, e.id ?? e.toolUseId]), [['tool', 't1-tool3'], ['tool-result', 't1-tool3']])
+  // a non-integer step_index is no id either
+  const frac = makeParser('agy-jsonl', { idSeed: 't9' })
+  assert.equal(toolsOf(frac.push(agyTool(1.5, 'ACTIVE', 'x')))[0].id, 't9-tool1')
+})
+
+test('E11 agy-jsonl: an indexless call left open by turn 1 cannot hijack turn 2 — the result closes the FIFO, ids stay monotonic', () => {
+  const p = makeParser('agy-jsonl', { idSeed: 't1' })
+  const noIdx = (state, name, extra) => {
+    const m = agyTool(0, state, name, extra)
+    delete m.step_update.step_index
+    return m
+  }
+  const orphan = toolsOf(p.push(noIdx('ACTIVE', 'run_command')))[0]
+  assert.equal(orphan.id, 't1-tool1')
+  p.push({ event: 'result', conversation_id: 'conv-1', result: { status: 'SUCCESS', response: 'one' } })
+  assert.equal(p.ids.outstanding.length, 0)
+  // turn 2's one-shot indexless call synthesizes its OWN pair, never closing the orphan
+  const shot = p.push(noIdx('DONE', 'run_command', { output: 'two' }))
+  assert.deepEqual(shot.map((e) => [e.k, e.id ?? e.toolUseId]), [['tool', 't1-tool2'], ['tool-result', 't1-tool2']])
+})
+
 // ── the id reaches the transcript ────────────────────────────────────────────
 
 test('E11: handleEvent stores ids on the transcript, and adapters without ids write what they always did', () => {
