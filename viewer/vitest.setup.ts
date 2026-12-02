@@ -21,7 +21,46 @@
 // — and it is imported lazily so the node-environment half of the suite never loads a DOM
 // library it has no use for.
 
-import { afterEach } from 'vitest'
+import { afterAll, afterEach } from 'vitest'
+
+/**
+ * Node >= 25 (and Node 24 under `--experimental-webstorage`) defines `localStorage` and
+ * `sessionStorage` as own properties on `globalThis`, with `localStorage` returning
+ * `undefined` (or throwing) unless `--localstorage-file` is passed. Vitest 3.x's jsdom
+ * `populateGlobal` skips any `window` key that already exists on `globalThis` unless it is
+ * in Vitest's hardcoded `KEYS` list — and neither storage property is. We stay on Vitest 3
+ * to preserve the Node >= 18.17 toolchain floor (`src/toolchain.test.ts`), so in jsdom files
+ * rebind both globals to the active `jsdom.window` storage objects (which inherit from
+ * `jsdom.window.Storage.prototype`, keeping `vi.spyOn(Storage.prototype, ...)` intact) and
+ * restore the original descriptors in `afterAll`.
+ */
+const domWindow = (globalThis as { jsdom?: { window?: Window } }).jsdom?.window
+const restoredStorageGlobals: Array<
+  ['localStorage' | 'sessionStorage', PropertyDescriptor | undefined]
+> = []
+if (domWindow) {
+  for (const key of ['localStorage', 'sessionStorage'] as const) {
+    const target = domWindow[key]
+    if (!target) continue
+    let current: unknown
+    try { current = (globalThis as Record<string, unknown>)[key] } catch { current = undefined }
+    if (current === target) continue
+    restoredStorageGlobals.push([key, Object.getOwnPropertyDescriptor(globalThis, key)])
+    Object.defineProperty(globalThis, key, {
+      value: target,
+      configurable: true,
+      enumerable: true,
+      writable: true,
+    })
+  }
+}
+
+afterAll(() => {
+  for (const [key, prev] of restoredStorageGlobals) {
+    if (prev) Object.defineProperty(globalThis, key, prev)
+    else delete (globalThis as Record<string, unknown>)[key]
+  }
+})
 
 /**
  * `CSS.escape`, which jsdom does not implement at all (there is no `CSS` global) and every
