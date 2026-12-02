@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] — 2026-12-02
+
+### Added
+
+- `agy` adapter for the Antigravity CLI (#14): `agy-jsonl` streaming protocol (`--input-format stream-json --output-format stream-json --dangerously-skip-permissions`), live mid-turn steering over open stdin with sequential turn acknowledgment, `--conversation <id>` resume, native `--json-schema` for object-root schemas with automatic prompt-contract fallback for non-object roots, effort mapping (`none`/`minimal` → `low`, `low..max`, auto-suppressed for effort-suffixed model slugs), live `step_update` tool pairing by `step_index`, redacted thinking blocks from `thinking_tokens`, and conversation-cumulative token accounting with atomic session-switch baselines across server and live browser folds. Viewer gets an `AG` monogram badge and contrast-verified magenta palette; `flowition-cockpit` gets live-steering hint support.
+
+### Fixed
+
+- Viewer Vitest jsdom suites now pass on Node ≥ 25 (`lts/*`), where native `globalThis.localStorage` / `sessionStorage` descriptors caused Vitest 3.x's `populateGlobal` to skip binding `jsdom.window` storage (#14). `viewer/vitest.setup.ts` rebinds both globals to `jsdom.window` and restores the original descriptors in `afterAll`, preserving the Node ≥ 18.17 toolchain floor.
+
 ## [0.8.2] — 2026-10-09
 
 ### Fixed
